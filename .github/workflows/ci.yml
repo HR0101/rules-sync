@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  common:
+    uses: HR0101/gh-ci-bootstrap/.github/workflows/common-ci.yml@v1
+    # リポごとに挙動を変えたい場合はコメントを外して調整できます:
+    # with:
+    #   enable-no-emoji: true
+    #   strict-emoji: false
+    #   enable-apple: true
+    #   max-file-size-mb: 10
+    #   always-run-builds: false
+
+  # rules-sync の自動テスト（Python 標準ライブラリと git だけで動き，一時ディレクトリの中で完結する）．
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Python と git のバージョン
+        run: python3 --version && git --version
+      - name: 自動テスト
+        run: python3 -m unittest discover -s tests -v

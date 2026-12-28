@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "global": {
+    "source": "~/.config/rules-sync/global-core.md",
+    "targets": [
+      { "name": "claude", "path": "~/.claude/CLAUDE.md", "enabled": true },
+      { "name": "codex", "path": "~/.codex/AGENTS.md", "enabled": true },
+      { "name": "gemini", "path": "~/.gemini/GEMINI.md", "enabled": true },
+      { "name": "copilot", "path": "~/.copilot/copilot-instructions.md", "enabled": "auto" },
+      { "name": "agy", "path": null, "enabled": true }
+    ]
+  },
+  "repo": {
+    "source": "rules/core.md",
+    "targets": [
+      { "name": "claude", "path": "CLAUDE.md", "enabled": true },
+      { "name": "codex", "path": "AGENTS.md", "enabled": true },
+      { "name": "gemini", "path": "GEMINI.md", "enabled": true },
+      { "name": "copilot", "path": ".github/copilot-instructions.md", "enabled": true },
+      { "name": "agy", "path": null, "enabled": true }
+    ]
+  }
+}

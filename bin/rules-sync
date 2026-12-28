@@ -1,0 +1,1254 @@
+#!/usr/bin/env python3
+"""rules-sync: 5種の AI CLI の規約ファイルを単一の正本から同期・検証する CLI．
+
+終了コード:
+  0: 正常（check では全対象が一致）
+  1: check で drifted / missing_marker / missing_file を検出
+  2: 引数・設定・正本・Git・入出力のエラー
+  3: 想定外の内部エラー
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import difflib
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Union
+
+EXIT_OK = 0
+EXIT_DRIFT = 1
+EXIT_ERROR = 2
+EXIT_INTERNAL = 3
+EXIT_INTERRUPTED = 130
+
+SCHEMA_VERSION = 1
+JSON_INDENT = 2
+SHORT_HASH_LENGTH = 12
+TEMP_TOKEN_BYTES = 8
+NEW_FILE_MODE = 0o666  # 実際の権限は umask で決まる
+BACKUP_DIR_MODE = 0o700
+FIRST_BACKUP_SUFFIX = 2
+TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
+
+SCOPE_GLOBAL = "global"
+SCOPE_REPO = "repo"
+SCOPE_ALL = "all"
+
+STATE_SYNCED = "synced"
+STATE_DRIFTED = "drifted"
+STATE_MISSING_MARKER = "missing_marker"
+STATE_MISSING_FILE = "missing_file"
+
+REASON_OUTDATED = "outdated"  # 区間は無傷で，正本だけが新しくなった
+REASON_EDITED = "edited"  # 区間の中が同期後に書き換えられた
+REASON_UNSYNCED = "unsynced"  # 空のマーカーを置いただけで，まだ同期していない
+
+STATUS_OK = "ok"
+STATUS_OUT_OF_SYNC = "out_of_sync"
+STATUS_ERROR = "error"
+
+ENABLED_AUTO = "auto"  # 対象ファイルが存在するときだけ有効にする
+
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "targets.default.json"
+USER_CONFIG_PATH = "~/.config/rules-sync/targets.json"
+REPO_CONFIG_NAME = ".rules-sync.json"
+GLOBAL_BACKUP_ROOT = "~/.local/state/devflow/backups/rules-sync"
+REPO_BACKUP_SUBDIR = "devflow/backups"
+OUTSIDE_HOME_DIR = "_outside-home"
+GIT_DIR_NAME = ".git"
+GIT_SYMLINK_MODE = "120000"
+GIT_MERGED_STAGE = "0"
+MAX_SYMLINK_DEPTH = 40
+
+UTF8_BOM = b"\xef\xbb\xbf"
+LF = b"\n"
+CRLF = b"\r\n"
+END_MARKER = b"<!-- rules-sync:end -->"
+
+# マーカーらしき行を広めに拾い，厳密な書式に合わないものは破損として扱う
+MARKER_LINE_PATTERN = re.compile(
+  rb"^(?:\xef\xbb\xbf)?(?P<indent>[ \t]*)"
+  rb"(?P<marker><!--[ \t]*rules-sync:(?P<kind>start|end)\b[^\r\n]*)",
+  re.MULTILINE,
+)
+START_MARKER_PATTERN = re.compile(
+  rb"<!-- rules-sync:start(?: sha256=(?P<sha256>[0-9a-fA-F]+))? -->"
+)
+
+SOURCE_TEMPLATE = """## 共通規約
+
+- 絵文字を使わない．
+- 日本語の読点は全角コンマ「，」，句点は全角ピリオド「．」にする．
+- インデントはスペース2つにする．
+- 変数名・関数名は camelCase にする．
+- コメントは日本語で書く．
+- 外部依存を追加しない．
+"""
+
+STATE_LABELS = {
+  STATE_SYNCED: "一致",
+  STATE_DRIFTED: "ドリフト",
+  STATE_MISSING_MARKER: "マーカー不備",
+  STATE_MISSING_FILE: "ファイルなし",
+}
+
+REASON_DETAILS = {
+  REASON_OUTDATED: "正本が更新されています．sync で反映できます",
+  REASON_EDITED: "マーカー内が手で編集されています",
+  REASON_UNSYNCED: "まだ同期されていません",
+}
+
+# パスを受け取り，内容か None（ファイルなし）を返す読み取り処理
+ReadFunction = Callable[[Path], "bytes | None"]
+
+
+class RulesSyncError(Exception):
+  """利用者へ原因と対処を伝えて終了コード 2 で終えるエラー．"""
+
+
+@dataclass(frozen=True)
+class MarkerBlock:
+  """マーカー区間の位置と内容．"""
+
+  start: int
+  end: int
+  body: bytes
+  declaredSha256: str | None
+  newline: bytes
+
+
+@dataclass(frozen=True)
+class Source:
+  """正規化済みの正本．"""
+
+  path: Path
+  body: bytes
+  sha256: str
+
+
+@dataclass(frozen=True)
+class Target:
+  """解決済みの同期対象．"""
+
+  scope: str
+  name: str
+  displayPath: str
+  realPath: Path
+
+
+@dataclass(frozen=True)
+class Inspection:
+  """対象ファイル1件の検査結果．"""
+
+  target: Target
+  source: Source
+  state: str
+  original: bytes | None = None
+  block: MarkerBlock | None = None
+  actualSha256: str | None = None
+  detail: str | None = None
+  reason: str | None = None
+  isBroken: bool = False
+
+
+@dataclass(frozen=True)
+class ScopePlan:
+  """1スコープ分の正本と検査結果．"""
+
+  scope: str
+  root: Path
+  source: Source
+  inspections: list[Inspection] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Change:
+  """書き込み予定の変更1件．"""
+
+  inspection: Inspection
+  updated: bytes
+  action: str
+
+
+@dataclass(frozen=True)
+class PreparedWrite:
+  """置換を待つ一時ファイル．"""
+
+  change: Change
+  tempPath: Path
+
+
+@dataclass(frozen=True)
+class SyncOptions:
+  """sync の動作を変える指定．"""
+
+  adopt: bool = False
+
+
+# ---------------------------------------------------------------------------
+# パスと Git
+# ---------------------------------------------------------------------------
+
+
+def expandHome(value: str) -> Path:
+  """先頭の ~ をホームディレクトリへ展開する．"""
+  return Path(os.path.expanduser(value))
+
+
+def resolveReal(path: Path) -> Path:
+  """シンボリックリンクを解決した絶対パスを返す．"""
+  return Path(os.path.realpath(path))
+
+
+def isInside(path: Path, parent: Path) -> bool:
+  """path が parent 以下にあるかを返す．"""
+  try:
+    path.relative_to(parent)
+  except ValueError:
+    return False
+  return True
+
+
+def runGit(*args: str) -> bytes:
+  """git を実行し，標準出力をそのまま返す．"""
+  try:
+    result = subprocess.run(
+      ["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False
+    )
+  except OSError as error:
+    raise RulesSyncError(f"git を実行できません．インストールと PATH を確認してください: {error}") from error
+  if result.returncode != 0:
+    message = result.stderr.decode("utf-8", "replace").strip()
+    raise RulesSyncError(f"git {args[0]} に失敗しました: {message}")
+  return result.stdout
+
+
+def findGitPath(option: str) -> Path:
+  """パスを1つ返す git rev-parse を実行する．"""
+  try:
+    output = runGit("rev-parse", option)
+  except RulesSyncError as error:
+    raise RulesSyncError(
+      f"Git リポジトリを特定できません．リポジトリ内で実行するか --scope global を指定してください: {error}"
+    ) from error
+  return resolveReal(Path(os.fsdecode(output.rstrip(b"\r\n"))))
+
+
+def findRepoRoot() -> Path:
+  """現在の作業ツリーの最上位を返す．"""
+  return findGitPath("--show-toplevel")
+
+
+def findRoot(scope: str) -> Path:
+  """スコープの基準ディレクトリを返す．"""
+  return resolveReal(expandHome("~")) if scope == SCOPE_GLOBAL else findRepoRoot()
+
+
+def requireRepoPath(root: Path, path: Path, value: str) -> Path:
+  """リポジトリ外と .git 内を指すパスを拒否する．"""
+  if not isInside(path, root) or path == root:
+    raise RulesSyncError(f"リポジトリ外を指すパスは扱えません．設定かリンク先を確認してください: {value}")
+  if path.relative_to(root).parts[0].lower() == GIT_DIR_NAME:
+    raise RulesSyncError(f".git 内のパスは扱えません．設定を確認してください: {value}")
+  return path
+
+
+def readFile(path: Path) -> bytes | None:
+  """ファイルを読む．存在しなければ None を返す．"""
+  try:
+    return path.read_bytes()
+  except FileNotFoundError:
+    return None
+  except OSError as error:
+    raise RulesSyncError(f"ファイルを読めません: {path}: {error}") from error
+
+
+class WorktreeView:
+  """作業ツリーの内容を読む．"""
+
+  def __init__(self, root: Path) -> None:
+    self.root = root
+
+  def resolve(self, value: str) -> Path:
+    """リポジトリ相対パスを，リンクを解決した絶対パスにする．"""
+    return requireRepoPath(self.root, resolveReal(self.root / value), value)
+
+  def exists(self, path: Path) -> bool:
+    """作業ツリーに path があるかを返す．"""
+    return os.path.lexists(path)
+
+  def read(self, path: Path) -> bytes | None:
+    """作業ツリーの内容を返す．"""
+    return readFile(path)
+
+
+class IndexView:
+  """コミットされる内容（Git のインデックス）を読む．
+
+  git commit -a などはフックへ一時インデックスを渡すため，GIT_* 環境変数はそのまま git へ引き継ぐ．
+  """
+
+  def __init__(self, root: Path) -> None:
+    self.root = root
+
+  def resolve(self, value: str) -> Path:
+    """リポジトリ相対パスを，インデックス内のリンクを解決した絶対パスにする．"""
+    path = Path(os.path.normpath(self.root / value))
+    return self.followLinks(requireRepoPath(self.root, path, value))[0]
+
+  def exists(self, path: Path) -> bool:
+    """インデックスに path があるかを返す．"""
+    return self.followLinks(path)[1] is not None
+
+  def read(self, path: Path) -> bytes | None:
+    """インデックスに登録された内容を返す．"""
+    objectId = self.followLinks(path)[1]
+    return None if objectId is None else runGit("cat-file", "blob", objectId)
+
+  def followLinks(self, path: Path) -> tuple[Path, str | None]:
+    """シンボリックリンクをたどり，実体のパスとオブジェクト ID を返す．"""
+    current = path
+    for _ in range(MAX_SYMLINK_DEPTH):
+      entry = self.findEntry(current)
+      if entry is None:
+        return current, None
+      mode, objectId = entry
+      if mode != GIT_SYMLINK_MODE:
+        return current, objectId
+      link = os.fsdecode(runGit("cat-file", "blob", objectId))
+      linkPath = Path(os.path.normpath(current.parent / link))
+      current = requireRepoPath(self.root, linkPath, str(path.relative_to(self.root)))
+    raise RulesSyncError(f"シンボリックリンクが循環しています: {path}")
+
+  def findEntry(self, path: Path) -> tuple[str, str] | None:
+    """インデックスの1項目からモードとオブジェクト ID を返す．"""
+    relativePath = path.relative_to(self.root).as_posix()
+    output = runGit("ls-files", "-s", "-z", "--full-name", "--", f":(top,literal){relativePath}")
+    for record in output.split(b"\0"):
+      metadata, _, name = record.partition(b"\t")
+      if name != os.fsencode(relativePath):
+        continue
+      mode, objectId, stage = metadata.decode("ascii").split()
+      if stage != GIT_MERGED_STAGE:
+        raise RulesSyncError(f"コンフリクトが未解決です．解決して git add してください: {relativePath}")
+      return mode, objectId
+    return None
+
+
+RepoView = Union[WorktreeView, IndexView]
+
+
+def hasRepoInput(view: RepoView, path: Path) -> bool:
+  """設定か正本があるかを返す．ステージし忘れは，別の内容で代替せずエラーにする．"""
+  if view.exists(path):
+    return True
+  if os.path.lexists(path):
+    raise RulesSyncError(f"ステージされていないため検証できません．git add してください: {path}")
+  return False
+
+
+# ---------------------------------------------------------------------------
+# 設定
+# ---------------------------------------------------------------------------
+
+
+def readJsonObject(path: Path, read: ReadFunction) -> dict:
+  """JSON オブジェクトを読み込む．"""
+  content = read(path)
+  if content is None:
+    raise RulesSyncError(f"設定ファイルがありません: {path}")
+  try:
+    data = json.loads(content.decode("utf-8"))
+  except ValueError as error:
+    raise RulesSyncError(f"設定ファイルが正しい UTF-8 の JSON ではありません: {path}: {error}") from error
+  if not isinstance(data, dict):
+    raise RulesSyncError(f"設定ファイルの最上位はオブジェクトにしてください: {path}")
+  return data
+
+
+def validateTarget(entry: object, path: Path) -> None:
+  """対象定義1件の型を検証する．"""
+  if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
+    raise RulesSyncError(f"targets の各要素には文字列の name が必要です: {path}")
+  name = entry["name"]
+  unknownKeys = set(entry) - {"name", "path", "enabled"}
+  if unknownKeys:
+    raise RulesSyncError(f"対象 {name} に未知のキーがあります: {sorted(unknownKeys)}: {path}")
+  targetPath = entry.get("path")
+  if targetPath is not None and (not isinstance(targetPath, str) or not targetPath):
+    raise RulesSyncError(f"対象 {name} の path は空でない文字列か null にしてください: {path}")
+  enabled = entry.get("enabled", True)
+  if not isinstance(enabled, bool) and enabled != ENABLED_AUTO:
+    raise RulesSyncError(f"対象 {name} の enabled は true / false / \"auto\" にしてください: {path}")
+
+
+def validateSection(section: object, path: Path) -> None:
+  """global / repo 節の型を検証する．"""
+  if not isinstance(section, dict) or set(section) - {"source", "targets"}:
+    raise RulesSyncError(f"global / repo は source と targets だけを持つオブジェクトにしてください: {path}")
+  if "source" in section and (not isinstance(section["source"], str) or not section["source"]):
+    raise RulesSyncError(f"source は空でない文字列にしてください: {path}")
+  entries = section.get("targets", [])
+  if not isinstance(entries, list):
+    raise RulesSyncError(f"targets は配列にしてください: {path}")
+  for entry in entries:
+    validateTarget(entry, path)
+  names = [entry["name"] for entry in entries]
+  if len(names) != len(set(names)):
+    raise RulesSyncError(f"targets の name が重複しています: {path}")
+
+
+def loadConfigFile(
+  path: Path, allowedScopes: tuple[str, ...], read: ReadFunction = readFile
+) -> dict:
+  """設定ファイルを読み込んで検証する．"""
+  data = readJsonObject(path, read)
+  if data.get("schemaVersion") != SCHEMA_VERSION:
+    raise RulesSyncError(f"schemaVersion は {SCHEMA_VERSION} にしてください: {path}")
+  unknownKeys = set(data) - {"schemaVersion", *allowedScopes}
+  if unknownKeys:
+    raise RulesSyncError(f"このファイルでは使えないキーがあります: {sorted(unknownKeys)}: {path}")
+  for scope in allowedScopes:
+    if scope in data:
+      validateSection(data[scope], path)
+  return data
+
+
+def mergeSection(base: dict, override: dict) -> dict:
+  """name をキーに対象定義を重ね合わせる．"""
+  merged = copy.deepcopy(base)
+  if "source" in override:
+    merged["source"] = override["source"]
+  entriesByName = {entry["name"]: entry for entry in merged["targets"]}
+  for entry in override.get("targets", []):
+    if entry["name"] in entriesByName:
+      entriesByName[entry["name"]].update(entry)
+    else:
+      merged["targets"].append(copy.deepcopy(entry))
+  return merged
+
+
+def loadDefaultConfig() -> dict:
+  """同梱の既定定義を読み込む．"""
+  return loadConfigFile(DEFAULT_CONFIG_PATH, (SCOPE_GLOBAL, SCOPE_REPO))
+
+
+def loadSharedSection(scope: str) -> dict:
+  """既定とユーザー設定を重ねた節を返す．"""
+  section = loadDefaultConfig()[scope]
+  userConfigPath = expandHome(USER_CONFIG_PATH)
+  if os.path.lexists(userConfigPath):
+    userConfig = loadConfigFile(userConfigPath, (SCOPE_GLOBAL, SCOPE_REPO))
+    section = mergeSection(section, userConfig.get(scope, {}))
+  return section
+
+
+def loadRepoSection(view: RepoView) -> dict:
+  """共通の節にリポジトリ設定を重ねる．グローバル側は変更させない．"""
+  section = loadSharedSection(SCOPE_REPO)
+  configPath = view.root / REPO_CONFIG_NAME
+  if hasRepoInput(view, configPath):
+    repoConfig = loadConfigFile(configPath, (SCOPE_REPO,), view.read)
+    section = mergeSection(section, repoConfig.get(SCOPE_REPO, {}))
+  return section
+
+
+def loadSection(scope: str, view: RepoView) -> dict:
+  """スコープに応じた節を返す．"""
+  return loadRepoSection(view) if scope == SCOPE_REPO else loadSharedSection(scope)
+
+
+# ---------------------------------------------------------------------------
+# 正本
+# ---------------------------------------------------------------------------
+
+
+def computeSha256(data: bytes) -> str:
+  """SHA-256 の16進表記を返す．"""
+  return hashlib.sha256(data).hexdigest()
+
+
+def normalizeNewlines(data: bytes) -> bytes:
+  """CRLF を LF にそろえる．"""
+  return data.replace(CRLF, LF)
+
+
+def normalizeSource(data: bytes) -> bytes:
+  """BOM を除き，改行を LF，末尾改行を1つにそろえる．"""
+  withoutBom = data[len(UTF8_BOM):] if data.startswith(UTF8_BOM) else data
+  return normalizeNewlines(withoutBom).rstrip(LF) + LF
+
+
+def loadSource(path: Path, read: ReadFunction = readFile) -> Source:
+  """正本を読み込み，配布できる内容かを検証する．"""
+  data = read(path)
+  if data is None:
+    raise RulesSyncError(
+      f"正本がありません: {path}．rules-sync init で作成するか --source で指定してください"
+    )
+  try:
+    data.decode("utf-8")
+  except UnicodeDecodeError as error:
+    raise RulesSyncError(f"正本は UTF-8 で保存してください: {path}: {error}") from error
+  body = normalizeSource(data)
+  if not body.strip():
+    raise RulesSyncError(f"正本が空です．規約が消えるのを防ぐため中止します: {path}")
+  if MARKER_LINE_PATTERN.search(body):
+    raise RulesSyncError(f"正本に rules-sync のマーカー行を含めないでください: {path}")
+  return Source(path, body, computeSha256(body))
+
+
+def loadRepoSource(section: dict, view: RepoView) -> Source:
+  """リポジトリの正本を読む．既定の正本がなければグローバル正本を使う．"""
+  sourcePath = view.resolve(section["source"])
+  isDefault = section["source"] == loadDefaultConfig()[SCOPE_REPO]["source"]
+  # 明示設定された正本の欠落は，別の規約で黙って代替せずエラーにする
+  if hasRepoInput(view, sourcePath) or not isDefault:
+    return loadSource(sourcePath, view.read)
+  return loadSource(resolveGlobalPath(loadSharedSection(SCOPE_GLOBAL)["source"]))
+
+
+def selectSource(scope: str, section: dict, view: RepoView, override: str | None) -> Source:
+  """使用する正本を決めて読み込む．"""
+  if override is not None:
+    return loadSource(Path(os.path.abspath(expandHome(override))))
+  if scope == SCOPE_GLOBAL:
+    return loadSource(resolveGlobalPath(section["source"]))
+  return loadRepoSource(section, view)
+
+
+# ---------------------------------------------------------------------------
+# 対象
+# ---------------------------------------------------------------------------
+
+
+def resolveGlobalPath(value: str) -> Path:
+  """グローバル側のパスを展開し，相対パスを拒否する．"""
+  path = expandHome(value)
+  if not path.is_absolute():
+    raise RulesSyncError(f"global のパスは絶対パスか ~ から始めてください: {value}")
+  return path
+
+
+def buildTarget(scope: str, view: RepoView, entry: dict) -> Target:
+  """対象定義から実パスを解決する．"""
+  if scope == SCOPE_REPO:
+    return Target(scope, entry["name"], entry["path"], view.resolve(entry["path"]))
+  path = resolveGlobalPath(entry["path"])
+  return Target(scope, entry["name"], str(path), resolveReal(path))
+
+
+def isEntryRequested(entry: dict, requested: list[str] | None) -> bool:
+  """対象を処理する候補かを返す．--targets の明示指定は enabled より優先する．"""
+  if entry.get("path") is None:  # agy のように，パスを設定するまで使わない対象
+    return False
+  if requested is not None:
+    return entry["name"] in requested
+  return entry.get("enabled", True) is not False
+
+
+def selectTargets(
+  scope: str, view: RepoView, section: dict, requested: list[str] | None
+) -> list[Target]:
+  """スコープ内で処理する対象を選ぶ．"""
+  selected = []
+  for entry in section["targets"]:
+    if not isEntryRequested(entry, requested):
+      continue
+    target = buildTarget(scope, view, entry)
+    isAuto = requested is None and entry.get("enabled") == ENABLED_AUTO
+    if not isAuto or view.exists(target.realPath):
+      selected.append(target)
+  if not selected and requested is None:
+    raise RulesSyncError(f"{scope} スコープに有効な対象がありません．targets の設定を確認してください")
+  return selected
+
+
+def parseTargetNames(value: str | None) -> list[str] | None:
+  """--targets のカンマ区切りを名前の一覧にする．"""
+  if value is None:
+    return None
+  names = [name.strip() for name in value.split(",") if name.strip()]
+  if not names:
+    raise RulesSyncError("--targets には対象名を1つ以上指定してください（例: claude,codex）")
+  return names
+
+
+# ---------------------------------------------------------------------------
+# マーカー区間と検査
+# ---------------------------------------------------------------------------
+
+
+def findMarkerBlock(data: bytes) -> MarkerBlock | None:
+  """マーカー区間を返す．なければ None，壊れていれば ValueError とする．"""
+  matches = list(MARKER_LINE_PATTERN.finditer(data))
+  if not matches:
+    return None
+  if [match["kind"] for match in matches] != [b"start", b"end"]:
+    raise ValueError("開始・終了マーカーが1組になっていません")
+  startMatch, endMatch = matches
+  startMarker = START_MARKER_PATTERN.fullmatch(startMatch["marker"].rstrip())
+  isEndValid = endMatch["marker"].rstrip() == END_MARKER
+  if startMarker is None or not isEndValid or startMatch["indent"] or endMatch["indent"]:
+    raise ValueError("マーカーの書式が正しくありません")
+  lineEnd = data.index(LF, startMatch.end("marker"))
+  newline = CRLF if data[lineEnd - 1:lineEnd] == b"\r" else LF
+  declared = startMarker["sha256"]
+  return MarkerBlock(
+    start=startMatch.start("marker"),
+    end=endMatch.start("marker") + len(END_MARKER),
+    body=data[lineEnd + len(LF):endMatch.start("marker")],
+    declaredSha256=declared.decode("ascii").lower() if declared else None,
+    newline=newline,
+  )
+
+
+def getDriftReason(block: MarkerBlock, actualSha256: str) -> str:
+  """マーカーに記録した同期時のハッシュから，ドリフトの原因を判別する．"""
+  if block.declaredSha256 == actualSha256:
+    return REASON_OUTDATED
+  if block.declaredSha256 is None and not block.body.strip():
+    return REASON_UNSYNCED
+  return REASON_EDITED
+
+
+def inspectBlock(target: Target, source: Source, original: bytes, block: MarkerBlock) -> Inspection:
+  """本文の実ハッシュとマーカー記載値の両方を正本と照合する．"""
+  actualSha256 = computeSha256(normalizeNewlines(block.body))
+  if actualSha256 == source.sha256 == block.declaredSha256:
+    return Inspection(target, source, STATE_SYNCED, original, block, actualSha256)
+  reason = getDriftReason(block, actualSha256)
+  isBodySame = actualSha256 == source.sha256
+  detail = "マーカーに記載された sha256 が本文と異なります" if isBodySame else REASON_DETAILS[reason]
+  return Inspection(target, source, STATE_DRIFTED, original, block, actualSha256, detail, reason)
+
+
+def describeMissing(target: Target) -> str | None:
+  """作業ツリーにはあるのに，ステージされていない場合だけ補足する．"""
+  return "ステージされていません（git add が必要です）" if target.realPath.exists() else None
+
+
+def inspectTarget(target: Target, source: Source, read: ReadFunction) -> Inspection:
+  """対象ファイル1件を読み取り専用で検査する．"""
+  original = read(target.realPath)
+  if original is None:
+    return Inspection(target, source, STATE_MISSING_FILE, detail=describeMissing(target))
+  try:
+    block = findMarkerBlock(original)
+  except ValueError as error:
+    return Inspection(
+      target, source, STATE_MISSING_MARKER, original, detail=str(error), isBroken=True
+    )
+  if block is None:
+    return Inspection(target, source, STATE_MISSING_MARKER, original)
+  return inspectBlock(target, source, original, block)
+
+
+def validatePlans(plans: list[ScopePlan]) -> None:
+  """正本の上書きと，同一実体への異なる正本の適用を防ぐ．"""
+  sourcePaths = {resolveReal(plan.source.path) for plan in plans}
+  hashesByPath: dict[Path, str] = {}
+  for plan in plans:
+    for inspection in plan.inspections:
+      realPath = inspection.target.realPath
+      if realPath in sourcePaths:
+        raise RulesSyncError(f"正本と同期対象が同じファイルです．どちらかを変更してください: {realPath}")
+      if hashesByPath.setdefault(realPath, plan.source.sha256) != plan.source.sha256:
+        raise RulesSyncError(f"1つのファイルに異なる正本が割り当てられています: {realPath}")
+
+
+def validateRequestedNames(requested: list[str] | None, targets: list[Target]) -> None:
+  """--targets の全名称が対象へ解決されたことを確認する．"""
+  if requested is None:
+    return
+  missing = sorted(set(requested) - {target.name for target in targets})
+  if missing:
+    raise RulesSyncError(f"--targets の名前が未定義か，path が未設定です: {', '.join(missing)}")
+
+
+def createView(scope: str, isStaged: bool) -> RepoView:
+  """読み取り元を選ぶ．グローバル側は常にファイルシステムを読む．"""
+  root = findRoot(scope)
+  return IndexView(root) if isStaged else WorktreeView(root)
+
+
+def buildPlans(
+  scope: str, sourceOverride: str | None, targetList: str | None, isStaged: bool = False
+) -> list[ScopePlan]:
+  """sync と check が共有する検査計画を組み立てる．"""
+  requested = parseTargetNames(targetList)
+  scopes = [SCOPE_GLOBAL, SCOPE_REPO] if scope == SCOPE_ALL else [scope]
+  selections = []
+  for scopeName in scopes:
+    view = createView(scopeName, isStaged)
+    section = loadSection(scopeName, view)
+    selections.append((scopeName, view, section, selectTargets(scopeName, view, section, requested)))
+  validateRequestedNames(requested, [target for item in selections for target in item[3]])
+  plans = []
+  for scopeName, view, section, targets in selections:
+    if targets:
+      source = selectSource(scopeName, section, view, sourceOverride)
+      inspections = [inspectTarget(target, source, view.read) for target in targets]
+      plans.append(ScopePlan(scopeName, view.root, source, inspections))
+  validatePlans(plans)
+  return plans
+
+
+# ---------------------------------------------------------------------------
+# sync
+# ---------------------------------------------------------------------------
+
+
+def renderBlock(source: Source, newline: bytes) -> bytes:
+  """正本からマーカーブロックを生成する．"""
+  startMarker = f"<!-- rules-sync:start sha256={source.sha256} -->".encode("ascii")
+  return startMarker + newline + source.body.replace(LF, newline) + END_MARKER
+
+
+def detectNewline(data: bytes) -> bytes:
+  """最初の改行から，追記に使う改行コードを決める．"""
+  firstLf = data.find(LF)
+  return CRLF if firstLf > 0 and data[firstLf - 1:firstLf] == b"\r" else LF
+
+
+def appendBlock(original: bytes, source: Source) -> bytes:
+  """既存内容をそのまま残し，末尾へマーカーブロックを追記する．"""
+  newline = detectNewline(original)
+  separator = b""
+  if original:
+    separator = newline if original.endswith(LF) else newline + newline
+  return original + separator + renderBlock(source, newline) + newline
+
+
+def findSourceText(data: bytes, source: Source) -> list[tuple[int, int]]:
+  """正本と完全に一致する文章の位置を，行単位で探す．改行コードの違いは無視する．"""
+  lines = source.body.rstrip(LF).split(LF)
+  body = rb"\r?\n".join(re.escape(line) for line in lines)
+  pattern = re.compile(rb"(?:^|\A\xef\xbb\xbf)(?P<body>" + body + rb")(?=\r?\n|\Z)", re.MULTILINE)
+  return [match.span("body") for match in pattern.finditer(data)]
+
+
+def findUnmanagedText(inspection: Inspection) -> list[tuple[int, int]]:
+  """マーカーの外にある，正本と同じ文章の位置を返す．"""
+  if inspection.original is None or inspection.isBroken:
+    return []
+  block = inspection.block
+  return [
+    (start, end) for start, end in findSourceText(inspection.original, inspection.source)
+    if block is None or end <= block.start or start >= block.end
+  ]
+
+
+def buildChange(inspection: Inspection, options: SyncOptions = SyncOptions()) -> Change:
+  """同期後のファイル全体と，変更の種類を決める．"""
+  original = inspection.original
+  source = inspection.source
+  block = inspection.block
+  if original is None:
+    return Change(inspection, appendBlock(b"", source), "新規作成")
+  if block is not None:
+    updated = original[:block.start] + renderBlock(source, block.newline) + original[block.end:]
+    return Change(inspection, updated, "区間を更新")
+  matches = findUnmanagedText(inspection)
+  if options.adopt and len(matches) == 1:
+    start, end = matches[0]
+    updated = original[:start] + renderBlock(source, detectNewline(original)) + original[end:]
+    return Change(inspection, updated, "既存の文章をマーカーで囲む")
+  return Change(inspection, appendBlock(original, source), "末尾へ追記")
+
+
+def collectChanges(plan: ScopePlan, seenPaths: set[Path], options: SyncOptions) -> list[Change]:
+  """書き込みが必要な変更を，実体ごとに1件だけ集める．"""
+  changes = []
+  for inspection in plan.inspections:
+    realPath = inspection.target.realPath
+    if inspection.state == STATE_SYNCED or realPath in seenPaths:
+      continue
+    seenPaths.add(realPath)
+    changes.append(buildChange(inspection, options))
+  return changes
+
+
+def getWarnings(inspection: Inspection, options: SyncOptions) -> list[str]:
+  """同期で見落としやすい点を文章にする．"""
+  warnings = []
+  isBodyReplaced = inspection.actualSha256 != inspection.source.sha256
+  if inspection.reason == REASON_EDITED and isBodyReplaced:
+    warnings.append("マーカー内の手編集を正本で置き換えます．必要な内容は正本へ移してください")
+  matchCount = len(findUnmanagedText(inspection))
+  isUnmarked = inspection.state == STATE_MISSING_MARKER
+  if options.adopt and isUnmarked and matchCount != 1:
+    warnings.append(f"正本と一致する文章が{matchCount}か所のため --adopt を使えず，末尾へ追記します")
+  elif matchCount > 0 and not (options.adopt and isUnmarked):
+    hint = "--adopt を付けると既存の文章を囲めます" if isUnmarked else "不要なら外側を削除してください"
+    warnings.append(f"正本と同じ文章がマーカーの外にもあり，規約が重複します．{hint}")
+  return warnings
+
+
+def printWarnings(plans: list[ScopePlan], options: SyncOptions) -> None:
+  """警告を標準エラー出力へ，実体ごとに1回だけ書く．"""
+  seenPaths = set()
+  for plan in plans:
+    for inspection in plan.inspections:
+      if inspection.target.realPath in seenPaths:
+        continue
+      seenPaths.add(inspection.target.realPath)
+      for message in getWarnings(inspection, options):
+        print(f"警告: {inspection.target.displayPath}: {message}", file=sys.stderr)
+
+
+def rejectBrokenMarkers(plans: list[ScopePlan]) -> None:
+  """壊れたマーカーが1件でもあれば，何も書かずに中止する．"""
+  broken = [
+    f"{inspection.target.realPath}: {inspection.detail}"
+    for plan in plans for inspection in plan.inspections if inspection.isBroken
+  ]
+  if broken:
+    raise RulesSyncError(
+      "マーカーが壊れているため，どのファイルも変更していません．手で直してから再実行してください:\n  "
+      + "\n  ".join(broken)
+    )
+
+
+def findBackupRoot(plan: ScopePlan) -> Path:
+  """スコープごとのバックアップ保存先を返す．"""
+  if plan.scope == SCOPE_GLOBAL:
+    return expandHome(GLOBAL_BACKUP_ROOT)
+  return findGitPath("--absolute-git-dir") / REPO_BACKUP_SUBDIR
+
+
+def createBackupDir(backupRoot: Path) -> Path:
+  """同じ秒に実行しても重ならないバックアップディレクトリを作る．"""
+  timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
+  backupRoot.mkdir(parents=True, exist_ok=True)
+  candidate = backupRoot / timestamp
+  suffix = FIRST_BACKUP_SUFFIX
+  while True:
+    try:
+      candidate.mkdir(mode=BACKUP_DIR_MODE)
+      return candidate
+    except FileExistsError:
+      candidate = backupRoot / f"{timestamp}-{suffix}"
+      suffix += 1
+
+
+def getBackupRelativePath(realPath: Path, root: Path) -> Path:
+  """同名ファイルが衝突しない，退避先の相対パスを返す．"""
+  if isInside(realPath, root):
+    return realPath.relative_to(root)
+  return Path(OUTSIDE_HOME_DIR) / realPath.relative_to(realPath.anchor)
+
+
+def backupChanges(plan: ScopePlan, changes: list[Change]) -> Path | None:
+  """既存ファイルを退避する．新規作成だけなら何も作らない．"""
+  existing = [change.inspection for change in changes if change.inspection.original is not None]
+  if not existing:
+    return None
+  try:
+    backupDir = createBackupDir(findBackupRoot(plan))
+    for inspection in existing:
+      realPath = inspection.target.realPath
+      destination = backupDir / getBackupRelativePath(realPath, plan.root)
+      destination.parent.mkdir(parents=True, exist_ok=True)
+      shutil.copy2(realPath, destination)
+      if destination.read_bytes() != inspection.original:
+        raise RulesSyncError(f"処理中に対象が変更されました．再実行してください: {realPath}")
+  except OSError as error:
+    raise RulesSyncError(f"バックアップに失敗したため，どのファイルも変更していません: {error}") from error
+  return backupDir
+
+
+def writeTempFile(tempPath: Path, data: bytes, mode: int | None) -> None:
+  """一時ファイルへ書き込み，ディスクへ確定させる．"""
+  descriptor = os.open(tempPath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, NEW_FILE_MODE)
+  with os.fdopen(descriptor, "wb") as handle:
+    handle.write(data)
+    handle.flush()
+    os.fsync(handle.fileno())
+  if mode is not None:
+    os.chmod(tempPath, mode)
+
+
+def createParentDirs(path: Path) -> list[Path]:
+  """親ディレクトリを作り，新しく作ったものを深い順に返す．"""
+  missing = [parent for parent in path.parents if not parent.exists()]
+  path.parent.mkdir(parents=True, exist_ok=True)
+  return missing
+
+
+def prepareWrite(change: Change) -> PreparedWrite:
+  """置換先と同じディレクトリに，同期後の内容を持つ一時ファイルを作る．"""
+  realPath = change.inspection.target.realPath
+  tempPath = realPath.with_name(f".{realPath.name}.{secrets.token_hex(TEMP_TOKEN_BYTES)}.tmp")
+  try:
+    mode = None
+    if change.inspection.original is not None:
+      mode = stat.S_IMODE(realPath.stat().st_mode)
+    writeTempFile(tempPath, change.updated, mode)
+  except BaseException:
+    removeQuietly(tempPath)
+    raise
+  return PreparedWrite(change, tempPath)
+
+
+def removeQuietly(path: Path) -> None:
+  """後始末として消す．元のエラーを隠さないよう，失敗しても続ける．"""
+  try:
+    os.unlink(path)
+  except OSError:
+    pass
+
+
+def removeEmptyDirs(paths: list[Path]) -> None:
+  """使わなかった新規ディレクトリを消す．中身があれば残す．"""
+  for path in paths:
+    try:
+      path.rmdir()
+    except OSError:
+      pass
+
+
+def verifyUnchanged(prepared: list[PreparedWrite]) -> None:
+  """検査後にほかのプロセスが編集した内容を失わないよう，置換前に再確認する．"""
+  for item in prepared:
+    inspection = item.change.inspection
+    if readFile(inspection.target.realPath) != inspection.original:
+      raise RulesSyncError(
+        f"処理中に対象が変更されたため，どのファイルも変更していません．再実行してください: "
+        f"{inspection.target.realPath}"
+      )
+
+
+def replaceAll(prepared: list[PreparedWrite]) -> None:
+  """一時ファイルを順に os.replace で置き換える．"""
+  replaced = []
+  for item in prepared:
+    realPath = item.change.inspection.target.realPath
+    try:
+      os.replace(item.tempPath, realPath)
+    except OSError as error:
+      done = "\n  ".join(replaced) or "なし"
+      raise RulesSyncError(
+        f"置換に失敗しました: {realPath}: {error}\n置換済みのファイル（元の内容はバックアップにあります）:\n  {done}"
+      ) from error
+    replaced.append(str(realPath))
+
+
+def writeChanges(changes: list[Change]) -> None:
+  """全件の一時ファイルを書き終えてから置換し，権限不足や容量不足での部分更新を防ぐ．"""
+  prepared: list[PreparedWrite] = []
+  createdDirs: list[Path] = []
+  try:
+    for change in changes:
+      createdDirs = createParentDirs(change.inspection.target.realPath) + createdDirs
+      prepared.append(prepareWrite(change))
+    verifyUnchanged(prepared)
+    replaceAll(prepared)
+  except OSError as error:
+    raise RulesSyncError(f"書き込みの準備に失敗したため，どのファイルも変更していません: {error}") from error
+  finally:
+    for item in prepared:
+      removeQuietly(item.tempPath)
+    removeEmptyDirs(createdDirs)
+
+
+def countDiffLines(change: Change) -> tuple[int, int]:
+  """追加行数と削除行数を返す．"""
+  before = (change.inspection.original or b"").splitlines(keepends=True)
+  after = change.updated.splitlines(keepends=True)
+  added = removed = 0
+  for tag, beforeStart, beforeEnd, afterStart, afterEnd in difflib.SequenceMatcher(
+    None, before, after, autojunk=False
+  ).get_opcodes():
+    if tag != "equal":
+      removed += beforeEnd - beforeStart
+      added += afterEnd - afterStart
+  return added, removed
+
+
+def decodeLines(data: bytes) -> list[str]:
+  """差分表示用に，改行を除いた行の一覧へ変換する．"""
+  text = data.decode("utf-8", "replace")
+  lines = [line.rstrip("\r") for line in text.split("\n")]
+  # 末尾の改行の有無は，空要素の有無として残るため差分から除く
+  return lines[:-1] if lines[-1] == "" else lines
+
+
+def printDiff(change: Change) -> None:
+  """現在の内容から同期後の内容への差分を表示する．"""
+  path = change.inspection.target.displayPath
+  before = decodeLines(change.inspection.original or b"")
+  after = decodeLines(change.updated)
+  for line in difflib.unified_diff(before, after, f"{path}（現在）", f"{path}（同期後）", lineterm=""):
+    print(line)
+
+
+def printScopeHeader(plan: ScopePlan) -> None:
+  """スコープと正本を表示する．"""
+  print(f"[{plan.scope}] 正本: {plan.source.path} (sha256={plan.source.sha256[:SHORT_HASH_LENGTH]})")
+
+
+def printChanges(plan: ScopePlan, changes: list[Change], isDryRun: bool, showDiff: bool) -> None:
+  """変更対象と差分要約を表示する．"""
+  printScopeHeader(plan)
+  if not changes:
+    print("  変更なし（すべて一致）")
+  suffix = "（予定）" if isDryRun else ""
+  for change in changes:
+    added, removed = countDiffLines(change)
+    path = change.inspection.target.displayPath
+    print(f"  {change.action}{suffix}: {path} (+{added} -{removed})")
+    if showDiff:
+      printDiff(change)
+
+
+def applyChanges(work: list[tuple[ScopePlan, list[Change]]]) -> None:
+  """全スコープの退避を終えてから，まとめて書き込む．"""
+  backups = [(plan, backupChanges(plan, changes)) for plan, changes in work]
+  # 途中で書き込みに失敗しても復旧できるよう，退避先を先に表示する
+  for plan, backupDir in backups:
+    if backupDir is not None:
+      print(f"[{plan.scope}] バックアップ: {backupDir}")
+  writeChanges([change for _, changes in work for change in changes])
+
+
+def runSync(args: argparse.Namespace) -> int:
+  """sync サブコマンドを実行する．"""
+  options = SyncOptions(adopt=args.adopt)
+  plans = buildPlans(args.scope, args.source, args.targets)
+  rejectBrokenMarkers(plans)
+  printWarnings(plans, options)
+  seenPaths: set[Path] = set()
+  work = [(plan, collectChanges(plan, seenPaths, options)) for plan in plans]
+  if not args.dryRun:
+    applyChanges(work)
+  for plan, changes in work:
+    printChanges(plan, changes, args.dryRun, args.diff)
+  return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# check
+# ---------------------------------------------------------------------------
+
+
+def getStatus(inspections: list[Inspection]) -> str:
+  """検査結果全体の状態を返す．"""
+  isSynced = all(inspection.state == STATE_SYNCED for inspection in inspections)
+  return STATUS_OK if isSynced else STATUS_OUT_OF_SYNC
+
+
+def buildTargetReport(inspection: Inspection, includeScope: bool) -> dict:
+  """対象1件分の JSON 要素を作る．"""
+  report = {
+    "path": inspection.target.displayPath,
+    "state": inspection.state,
+    "actualSha256": inspection.actualSha256,
+  }
+  if inspection.reason is not None:
+    report["reason"] = inspection.reason
+  if inspection.detail is not None:
+    report["detail"] = inspection.detail
+  if includeScope:
+    report["scope"] = inspection.target.scope
+  return report
+
+
+def buildReport(scope: str, plans: list[ScopePlan]) -> dict:
+  """check --json の出力を作る．all の代表値には最後（repo）の正本を使う．"""
+  isAll = scope == SCOPE_ALL
+  inspections = [inspection for plan in plans for inspection in plan.inspections]
+  report = {
+    "schemaVersion": SCHEMA_VERSION,
+    "scope": scope,
+    "sourcePath": str(plans[-1].source.path),
+    "rulesSha256": plans[-1].source.sha256,
+    "status": getStatus(inspections),
+    "targets": [buildTargetReport(inspection, isAll) for inspection in inspections],
+  }
+  if isAll:
+    report["scopes"] = [
+      {
+        "scope": plan.scope,
+        "sourcePath": str(plan.source.path),
+        "rulesSha256": plan.source.sha256,
+        "status": getStatus(plan.inspections),
+      }
+      for plan in plans
+    ]
+  return report
+
+
+def buildErrorReport(scope: str, message: str) -> dict:
+  """検証できなかったときも同じ形で読める JSON を作る．"""
+  return {
+    "schemaVersion": SCHEMA_VERSION,
+    "scope": scope,
+    "sourcePath": None,
+    "rulesSha256": None,
+    "status": STATUS_ERROR,
+    "targets": [],
+    "error": message,
+  }
+
+
+def printJson(data: dict) -> None:
+  """JSON を標準出力へ書く．"""
+  print(json.dumps(data, ensure_ascii=False, indent=JSON_INDENT))
+
+
+def printCheckResult(plans: list[ScopePlan], showDiff: bool) -> None:
+  """検査結果を人間向けに表示する．"""
+  for plan in plans:
+    printScopeHeader(plan)
+    for inspection in plan.inspections:
+      detail = f"（{inspection.detail}）" if inspection.detail else ""
+      print(f"  {STATE_LABELS[inspection.state]}: {inspection.target.displayPath}{detail}")
+      if showDiff and inspection.state != STATE_SYNCED and not inspection.isBroken:
+        printDiff(buildChange(inspection))
+
+
+def runCheck(args: argparse.Namespace) -> int:
+  """check サブコマンドを実行する．"""
+  if args.staged and args.scope != SCOPE_REPO:
+    raise RulesSyncError("--staged は --scope repo でだけ使えます")
+  plans = buildPlans(args.scope, args.source, args.targets, args.staged)
+  if args.json:
+    printJson(buildReport(args.scope, plans))
+  else:
+    printCheckResult(plans, args.diff)
+  inspections = [inspection for plan in plans for inspection in plan.inspections]
+  return EXIT_OK if getStatus(inspections) == STATUS_OK else EXIT_DRIFT
+
+
+# ---------------------------------------------------------------------------
+# init
+# ---------------------------------------------------------------------------
+
+
+def createFileIfMissing(path: Path, data: bytes) -> None:
+  """既存ファイルを上書きせずに新規作成する．"""
+  try:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "xb") as handle:
+      handle.write(data)
+  except FileExistsError:
+    print(f"  既存のため維持: {path}")
+    return
+  except OSError as error:
+    raise RulesSyncError(f"ファイルを作成できません: {path}: {error}") from error
+  print(f"  作成: {path}")
+
+
+def getInitialSource(scope: str) -> bytes:
+  """リポジトリではグローバル正本を写し，なければひな形を使う．"""
+  if scope == SCOPE_REPO:
+    globalSourcePath = resolveGlobalPath(loadSharedSection(SCOPE_GLOBAL)["source"])
+    if globalSourcePath.exists():
+      return loadSource(globalSourcePath).body
+  return SOURCE_TEMPLATE.encode("utf-8")
+
+
+def runInit(args: argparse.Namespace) -> int:
+  """init サブコマンドを実行する．"""
+  scope = args.scope
+  view = createView(scope, isStaged=False)
+  section = loadSection(scope, view)
+  if scope == SCOPE_GLOBAL:
+    configPath = expandHome(USER_CONFIG_PATH)
+    sourcePath = resolveGlobalPath(section["source"])
+  else:
+    configPath = view.root / REPO_CONFIG_NAME
+    sourcePath = view.resolve(section["source"])
+  config = {"schemaVersion": SCHEMA_VERSION, scope: section}
+  configText = json.dumps(config, ensure_ascii=False, indent=JSON_INDENT) + "\n"
+  initialSource = getInitialSource(scope)
+  print(f"[{scope}] 初期化")
+  createFileIfMissing(configPath, configText.encode("utf-8"))
+  createFileIfMissing(sourcePath, initialSource)
+  return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# エントリーポイント
+# ---------------------------------------------------------------------------
+
+
+def addSelectionOptions(parser: argparse.ArgumentParser) -> None:
+  """sync と check に共通する引数を追加する．"""
+  parser.add_argument(
+    "--scope", choices=[SCOPE_GLOBAL, SCOPE_REPO, SCOPE_ALL], default=SCOPE_REPO,
+    help="対象スコープ（既定: repo）",
+  )
+  parser.add_argument("--source", metavar="PATH", help="正本のパス（選択した全スコープに適用）")
+  parser.add_argument("--targets", metavar="LIST", help="対象名のカンマ区切り（例: claude,codex）")
+
+
+def buildParser() -> argparse.ArgumentParser:
+  """コマンドライン引数の定義を組み立てる．"""
+  parser = argparse.ArgumentParser(
+    prog="rules-sync", description="AI CLI の規約ファイルを正本から同期・検証する", allow_abbrev=False
+  )
+  commands = parser.add_subparsers(dest="command", required=True)
+  syncParser = commands.add_parser("sync", help="マーカー区間を正本へ同期する", allow_abbrev=False)
+  addSelectionOptions(syncParser)
+  syncParser.add_argument("--dry-run", dest="dryRun", action="store_true", help="書き込まずに差分要約を表示する")
+  syncParser.add_argument("--diff", action="store_true", help="差分の本文も表示する")
+  syncParser.add_argument(
+    "--adopt", action="store_true", help="正本と同じ既存の文章を，追記せずマーカーで囲む"
+  )
+  syncParser.set_defaults(handler=runSync)
+  checkParser = commands.add_parser("check", help="正本との一致を検証する", allow_abbrev=False)
+  addSelectionOptions(checkParser)
+  checkParser.add_argument(
+    "--staged", action="store_true", help="作業ツリーではなく，コミットされる内容を検証する（repo のみ）"
+  )
+  outputGroup = checkParser.add_mutually_exclusive_group()
+  outputGroup.add_argument("--json", action="store_true", help="JSON で出力する")
+  outputGroup.add_argument("--diff", action="store_true", help="同期した場合の差分も表示する")
+  checkParser.set_defaults(handler=runCheck)
+  initParser = commands.add_parser("init", help="対象定義と正本を初期化する", allow_abbrev=False)
+  initParser.add_argument(
+    "--scope", choices=[SCOPE_GLOBAL, SCOPE_REPO], default=SCOPE_REPO, help="対象スコープ（既定: repo）"
+  )
+  initParser.set_defaults(handler=runInit)
+  return parser
+
+
+def reportError(args: argparse.Namespace, message: str) -> None:
+  """エラーを標準エラー出力へ書き，--json なら JSON も出力する．"""
+  print(f"エラー: {message}", file=sys.stderr)
+  if getattr(args, "json", False):
+    printJson(buildErrorReport(args.scope, message))
+
+
+def main() -> int:
+  """CLI を実行して終了コードを返す．"""
+  for stream in (sys.stdout, sys.stderr):
+    stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+  args = buildParser().parse_args()
+  try:
+    return args.handler(args)
+  except RulesSyncError as error:
+    reportError(args, str(error))
+    return EXIT_ERROR
+  except KeyboardInterrupt:
+    return EXIT_INTERRUPTED
+  except Exception as error:  # 未捕捉例外の終了コード 1 がドリフトと誤認されるのを防ぐ
+    reportError(args, f"内部エラー: {type(error).__name__}: {error}")
+    return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+  sys.exit(main())
