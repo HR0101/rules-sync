@@ -114,44 +114,18 @@ rules-sync sync --scope global --dry-run --diff
 rules-sync sync --scope global
 ```
 
-## gh-ci-bootstrap への接続
+## コミット前の検査
 
-[gh-ci-bootstrap](https://github.com/HR0101/gh-ci-bootstrap) を使っている場合だけの，任意の設定です．
+[gh-ci-bootstrap](https://github.com/HR0101/gh-ci-bootstrap) には，この検査が組み込まれています．両方を導入すると，`.rules-sync.json` があるリポジトリで次のように動きます．`gh-ci-bootstrap` を入れる前からあるリポジトリでは，先に `git init` を1回実行してフックを反映してください．
 
-どちらも，`.rules-sync.json` があるリポジトリだけを検査します．検証自体ができなかった場合（終了コード 2 以上）は，警告を出して続行します．
+- `git commit`：コミットされる規約が正本と一致しなければ止めます．規約ファイルの削除だけのコミットも対象です．
+- `ci-check`：作業ツリーの規約を検証します．`--staged` を付けると，ステージ済みの内容を検証します．
+- 検証自体ができなかった場合（終了コード 2 以上）は，警告を出して続行します．
 
-`scripts/pre-commit-ci-check` には，`git diff --cached` でステージの有無を調べる `if` の直前に追加します．その `if` は削除だけのコミットを通すため，後ろに置くと規約ファイルの削除を見逃します．
-
-```bash
-# rules-sync: コミットされる規約が正本と一致するかを検証する
-if command -v rules-sync >/dev/null 2>&1 && git cat-file -e :.rules-sync.json 2>/dev/null; then
-  rulesStatus=0
-  rules-sync check --scope repo --staged >&2 || rulesStatus=$?
-  if [ "$rulesStatus" -eq 1 ]; then
-    echo "[rules-sync] 規約が正本と一致しません．rules-sync sync --scope repo の結果を git add してください．" >&2
-    exit 1
-  elif [ "$rulesStatus" -ne 0 ]; then
-    echo "[rules-sync] Warning: 検証できませんでした ($rulesStatus)．" >&2
-  fi
-fi
-```
-
-`bin/ci-check` には，最終行の `exec python3 "$CHECKER" "$@"` の直前に追加します．
+`gh-ci-bootstrap` を使わない場合は，自分の `pre-commit` フックから次のコマンドを呼びます．
 
 ```bash
-# rules-sync: ci-check --staged のときだけ，コミットされる内容を検証する
-if [ -f "$repo_root/.rules-sync.json" ] && command -v rules-sync >/dev/null 2>&1; then
-  rulesOption=""
-  case " $* " in *" --staged "*) rulesOption="--staged" ;; esac
-  rulesStatus=0
-  rules-sync check --scope repo ${rulesOption:+"$rulesOption"} >&2 || rulesStatus=$?
-  if [ "$rulesStatus" -eq 1 ]; then
-    echo "[rules-sync] 規約が正本と一致しません．rules-sync sync --scope repo を実行してください．" >&2
-    exit 1
-  elif [ "$rulesStatus" -ne 0 ]; then
-    echo "[rules-sync] Warning: 検証できませんでした ($rulesStatus)．" >&2
-  fi
-fi
+rules-sync check --scope repo --staged
 ```
 
 ## テスト
