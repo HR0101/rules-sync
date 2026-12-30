@@ -2,11 +2,29 @@
 
 Claude Code / Codex CLI / Gemini CLI / GitHub Copilot CLI / Antigravity CLI の規約ファイルを，1つの正本から同期・検証する CLI です．Python 3 の標準ライブラリだけで動きます．設計は [DESIGN.md](DESIGN.md) にあります．
 
-## 使い方
+## 動作環境
+
+- macOS または Linux
+- Python 3.9 以降（3.9 と 3.12 で確認済み）
+- Git
+
+Windows では動作を確認していません．`install.sh` は bash 用なので，WSL で使ってください．
+
+## 導入
 
 ```bash
-./install.sh                              # ~/.local/bin/rules-sync へリンクを配置
+git clone https://github.com/HR0101/rules-sync.git
+cd rules-sync
+./install.sh
+```
 
+`install.sh` は `~/.local/bin/rules-sync` へリンクを置きます．`~/.local/bin` が `PATH` にない場合は，注意を表示するのでシェルの設定に追加してください．リンク先は clone したディレクトリなので，導入後に移動や削除をすると動かなくなります．更新は `git pull`，取り外しは `rm ~/.local/bin/rules-sync` です．
+
+## 使い方
+
+同期したいリポジトリの中で実行します．`init` のあと，作成された `rules/core.md` に規約を書いてから同期してください．
+
+```bash
 rules-sync init  --scope repo             # .rules-sync.json と rules/core.md を作成
 rules-sync sync  --scope repo --dry-run   # 書き込まずに変更対象と増減行数を確認
 rules-sync sync  --scope repo             # 同期
@@ -38,6 +56,15 @@ rules-sync check --scope repo --json      # 検証（読み取り専用）
 | `repo` | `rules/core.md`（なければグローバル正本） | `.rules-sync.json` | `<git-dir>/devflow/backups/<timestamp>/` |
 
 既定の対象は [config/targets.default.json](config/targets.default.json) です．上書き用の設定には，`name` が同じ項目の差分だけを書けます．`enabled` は `true`，`false`，`"auto"`（ファイルが存在するときだけ有効）のいずれかです．
+
+既定では，使っていない CLI の規約ファイルも作成します．不要な対象は，`sync` の前に `enabled` を `false` にしてください．
+
+```json
+{
+  "schemaVersion": 1,
+  "repo": { "targets": [{ "name": "gemini", "enabled": false }] }
+}
+```
 
 `agy` はパスを設定するまで対象になりません．使う場合は次のように指定します．
 
@@ -89,6 +116,8 @@ rules-sync sync --scope global
 
 ## gh-ci-bootstrap への接続
 
+[gh-ci-bootstrap](https://github.com/HR0101/gh-ci-bootstrap) を使っている場合だけの，任意の設定です．
+
 どちらも，`.rules-sync.json` があるリポジトリだけを検査します．検証自体ができなかった場合（終了コード 2 以上）は，警告を出して続行します．
 
 `scripts/pre-commit-ci-check` には，`git diff --cached` でステージの有無を調べる `if` の直前に追加します．その `if` は削除だけのコミットを通すため，後ろに置くと規約ファイルの削除を見逃します．
@@ -132,3 +161,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 テストは一時ディレクトリを `HOME` とリポジトリに見立てて実行します．実環境の規約ファイルには触れません．
+
+## ライセンス
+
+[MIT License](LICENSE) です．

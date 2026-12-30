@@ -81,7 +81,7 @@ rules-sync init  [--scope global|repo]
 {
   "schemaVersion": 1,
   "scope": "repo",
-  "sourcePath": "/Users/Rhara/.config/rules-sync/global-core.md",
+  "sourcePath": "~/.config/rules-sync/global-core.md",
   "rulesSha256": "e3b0c44298fc1c149afbf4c8996fb924",
   "status": "ok",
   "targets": [

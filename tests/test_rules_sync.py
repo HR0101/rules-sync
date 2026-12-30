@@ -66,6 +66,8 @@ class RulesSyncTestCase(unittest.TestCase):
     # GIT_* を除き，実環境のリポジトリやグローバル設定の影響を受けないようにする
     self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     self.env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    # macOS 標準の Python は HOME の下にキャッシュを作るため，書き込みの検査に混ざらないよう止める
+    self.env["PYTHONDONTWRITEBYTECODE"] = "1"
     subprocess.run(["git", "init", "-q", str(self.repo)], env=self.env, check=True)
     self.writeFile(self.repo / "rules/core.md", SOURCE_TEXT)
     self.writeFile(self.home / ".config/rules-sync/global-core.md", GLOBAL_SOURCE_TEXT)
